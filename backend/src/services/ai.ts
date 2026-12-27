@@ -3,31 +3,99 @@ import { config } from '../config.js';
 import type { IBall } from '../models/Ball.js';
 import type { Scoreboard } from './scoreboard.js';
 
-let client: GoogleGenAI | null = null;
-let quotaCooldownUntil = 0;
+let geminiClient: GoogleGenAI | null = null;
+let geminiCooldownUntil = 0;
+let groqCooldownUntil = 0;
+
+const COOLDOWN_MS = 15 * 60 * 1000;
 
 function isQuotaError(err: unknown): boolean {
   const status = (err as { status?: number })?.status;
   if (status === 429) return true;
   const msg = err instanceof Error ? err.message : String(err);
-  return msg.includes('RESOURCE_EXHAUSTED') || msg.includes('quota');
+  return msg.includes('RESOURCE_EXHAUSTED') || msg.includes('quota') || msg.includes('rate_limit');
 }
 
-function noteQuotaExceeded(context: string): void {
-  const cooldownMs = 15 * 60 * 1000;
-  if (Date.now() >= quotaCooldownUntil) {
-    console.warn(`Gemini quota exceeded (${context}); using fallback for 15m`);
-  }
-  quotaCooldownUntil = Date.now() + cooldownMs;
-}
-
-function getClient(): GoogleGenAI | null {
+function getGeminiClient(): GoogleGenAI | null {
   const key = config.geminiApiKey.trim();
   if (!key || key === 'your-gemini-api-key') return null;
-  if (!client) {
-    client = new GoogleGenAI({ apiKey: key });
+  if (!geminiClient) {
+    geminiClient = new GoogleGenAI({ apiKey: key });
   }
-  return client;
+  return geminiClient;
+}
+
+function hasGroqKey(): boolean {
+  const key = config.groqApiKey.trim();
+  return Boolean(key && key !== 'your-groq-api-key');
+}
+
+async function callGroq(prompt: string): Promise<string> {
+  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${config.groqApiKey.trim()}`,
+    },
+    body: JSON.stringify({
+      model: config.groqModel,
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.2,
+    }),
+  });
+
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    const err = new Error(`Groq API error (${res.status}): ${body}`) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+
+  const data = (await res.json()) as {
+    choices?: { message?: { content?: string } }[];
+  };
+  return data.choices?.[0]?.message?.content?.trim() ?? '';
+}
+
+async function generateText(prompt: string, context: string): Promise<string | null> {
+  if (hasGroqKey() && Date.now() >= groqCooldownUntil) {
+    try {
+      const text = await callGroq(prompt);
+      if (text) return text;
+    } catch (err) {
+      if (isQuotaError(err)) {
+        if (Date.now() >= groqCooldownUntil) {
+          console.warn(`Groq quota exceeded (${context}); cooling down for 15m`);
+        }
+        groqCooldownUntil = Date.now() + COOLDOWN_MS;
+      } else {
+        console.error(`Groq ${context} failed:`, err);
+      }
+    }
+  }
+
+  const gemini = getGeminiClient();
+  if (gemini && Date.now() >= geminiCooldownUntil) {
+    try {
+      const response = await gemini.models.generateContent({
+        model: config.geminiModel,
+        contents: prompt,
+      });
+      const text = response.text?.trim() ?? '';
+      if (text) return text;
+    } catch (err) {
+      if (isQuotaError(err)) {
+        if (Date.now() >= geminiCooldownUntil) {
+          console.warn(`Gemini quota exceeded (${context}); cooling down for 15m`);
+        }
+        geminiCooldownUntil = Date.now() + COOLDOWN_MS;
+      } else {
+        console.error(`Gemini ${context} failed:`, err);
+      }
+    }
+  }
+
+  return null;
 }
 
 const TOXIC_PATTERNS = [
@@ -71,51 +139,82 @@ function fallbackCommentary(ball: IBall): string {
   return `${overLabel} ${ball.batter} takes ${ball.runs} run(s) off ${ball.bowler}.`;
 }
 
+function fallbackAskAnswer(question: string, scoreboard: Scoreboard): string {
+  const q = question.toLowerCase();
+  const active =
+    scoreboard.inningsSummaries.find((i) => i.innings === scoreboard.currentInnings) ??
+    scoreboard.inningsSummaries[0];
+
+  if (q.includes('score') || q.includes('how many runs') || q.includes('total')) {
+    const targetNote =
+      scoreboard.target !== null && scoreboard.currentInnings === 2
+        ? ` Target is ${scoreboard.target}.`
+        : '';
+    return `${scoreboard.battingTeam} are ${scoreboard.runs}/${scoreboard.wickets} in ${scoreboard.overs} overs (CRR ${scoreboard.runRate.toFixed(2)}).${targetNote}`;
+  }
+
+  if (q.includes('run rate') || q.includes('crr') || q.includes('rate')) {
+    return `Current run rate is ${scoreboard.runRate.toFixed(2)} (${scoreboard.runs}/${scoreboard.wickets} in ${scoreboard.overs} overs).`;
+  }
+
+  if (q.includes('most runs') || q.includes('top batter') || q.includes('top scorer') || q.includes('best batter')) {
+    const batters = scoreboard.inningsSummaries.flatMap((i) => i.batters);
+    if (batters.length === 0) return 'No batting stats are available yet in the current match data.';
+    const top = [...batters].sort((a, b) => b.runs - a.runs)[0];
+    return `${top.name} leads with ${top.runs} runs off ${top.balls} balls (${top.fours} fours, ${top.sixes} sixes).`;
+  }
+
+  if (q.includes('wicket') || q.includes('top bowler') || q.includes('best bowler')) {
+    const bowlers = scoreboard.inningsSummaries.flatMap((i) => i.bowlers);
+    if (bowlers.length === 0) return 'No bowling stats are available yet in the current match data.';
+    const top = [...bowlers].sort((a, b) => b.wickets - a.wickets || a.runs - b.runs)[0];
+    return `${top.name} has the most wickets with ${top.wickets} for ${top.runs} runs in ${top.overs} overs.`;
+  }
+
+  if (q.includes('target') || q.includes('chase') || q.includes('need')) {
+    if (scoreboard.target === null) return 'This is the first innings, so no target has been set yet.';
+    const needed = Math.max(0, scoreboard.target - scoreboard.runs);
+    return `Target is ${scoreboard.target}. ${scoreboard.battingTeam} need ${needed} more run(s).`;
+  }
+
+  if (q.includes('last over') || q.includes('recent over')) {
+    const last = active?.recentOvers.at(-1);
+    if (!last) return 'No overs have been recorded yet in the current innings.';
+    return `Over ${last.over}: ${last.runs} run(s), ${last.wickets} wicket(s) (${last.balls.join(', ')}).`;
+  }
+
+  return 'I cannot answer that from the available match data right now (AI quota is temporarily exhausted). Try asking about score, run rate, top scorer, top bowler, target, or recent over.';
+}
+
 export async function moderateChatMessage(
   text: string
 ): Promise<{ abusive: boolean; reason: string }> {
-  const ai = getClient();
-  if (!ai || Date.now() < quotaCooldownUntil) {
+  const prompt = [
+    'You are a strict chat moderator for a live cricket match fan chat.',
+    'Decide if the following message is abusive, hateful, harassing, threatening, or contains severe profanity.',
+    'Friendly cricket banter and excitement (e.g. "what a shot!", "come on India!", "terrible drop") are ALLOWED.',
+    'Reply with ONLY valid JSON: {"abusive": true|false, "reason": "short reason or empty string"}.',
+    `Message: ${JSON.stringify(text)}`,
+  ].join('\n');
+
+  const raw = await generateText(prompt, 'moderation');
+  if (!raw) {
     return fallbackModeration(text);
   }
 
   try {
-    const prompt = [
-      'You are a strict chat moderator for a live cricket match fan chat.',
-      'Decide if the following message is abusive, hateful, harassing, threatening, or contains severe profanity.',
-      'Friendly cricket banter and excitement (e.g. "what a shot!", "come on India!", "terrible drop") are ALLOWED.',
-      'Reply with ONLY valid JSON: {"abusive": true|false, "reason": "short reason or empty string"}.',
-      `Message: ${JSON.stringify(text)}`,
-    ].join('\n');
-
-    const response = await ai.models.generateContent({
-      model: config.geminiModel,
-      contents: prompt,
-    });
-
-    const raw = (response.text ?? '').trim();
     const jsonText = raw.replace(/^```json\s*/i, '').replace(/```$/, '').trim();
     const parsed = JSON.parse(jsonText) as { abusive?: boolean; reason?: string };
     return {
       abusive: Boolean(parsed.abusive),
       reason: typeof parsed.reason === 'string' ? parsed.reason : '',
     };
-  } catch (err) {
-    if (isQuotaError(err)) {
-      noteQuotaExceeded('moderation');
-    } else {
-      console.error('Gemini moderation failed, using fallback:', err);
-    }
+  } catch {
     return fallbackModeration(text);
   }
 }
 
 export async function generateBallCommentary(ball: IBall): Promise<string> {
-  const ai = getClient();
-  if (!ai || Date.now() < quotaCooldownUntil) {
-    return fallbackCommentary(ball);
-  }
-
   const facts = {
     innings: ball.innings,
     over: ball.over,
@@ -130,42 +229,23 @@ export async function generateBallCommentary(ball: IBall): Promise<string> {
     wicketType: ball.wicketType ?? null,
   };
 
-  try {
-    const prompt = [
-      'Write exactly ONE punchy line of cricket commentary (max 20 words) using ONLY the JSON facts below.',
-      'Do not invent shot locations, fielders, speeds, scores, or anything not in the facts.',
-      JSON.stringify(facts),
-    ].join('\n');
+  const prompt = [
+    'Write exactly ONE punchy line of cricket commentary (max 20 words) using ONLY the JSON facts below.',
+    'Do not invent shot locations, fielders, speeds, scores, or anything not in the facts.',
+    JSON.stringify(facts),
+  ].join('\n');
 
-    const response = await ai.models.generateContent({
-      model: config.geminiModel,
-      contents: prompt,
-    });
-
-    const line = (response.text ?? '').replace(/\s+/g, ' ').trim();
-    return line || fallbackCommentary(ball);
-  } catch (err) {
-    if (isQuotaError(err)) {
-      noteQuotaExceeded('commentary');
-    } else {
-      console.error('Gemini commentary failed, using fallback:', err);
-    }
+  const raw = await generateText(prompt, 'commentary');
+  if (!raw) {
     return fallbackCommentary(ball);
   }
+  return raw.replace(/\s+/g, ' ').trim() || fallbackCommentary(ball);
 }
 
 export async function askMatchQuestion(
   question: string,
   scoreboard: Scoreboard
 ): Promise<string> {
-  const ai = getClient();
-  if (!ai) {
-    return 'AI match Q&A is unavailable because GEMINI_API_KEY is not configured.';
-  }
-  if (Date.now() < quotaCooldownUntil) {
-    return 'Gemini API daily free-tier quota is temporarily exhausted. Please try again later.';
-  }
-
   // Only include facts derived straight from MongoDB
   const matchFacts = {
     title: scoreboard.title,
@@ -205,19 +285,9 @@ export async function askMatchQuestion(
     `QUESTION: ${JSON.stringify(question)}`,
   ].join('\n');
 
-  try {
-    const response = await ai.models.generateContent({
-      model: config.geminiModel,
-      contents: prompt,
-    });
-
-    const answer = (response.text ?? '').trim();
-    return answer || 'I could not find an answer to that in the current match data.';
-  } catch (err) {
-    if (isQuotaError(err)) {
-      noteQuotaExceeded('ask');
-      return 'Gemini API daily free-tier quota is temporarily exhausted. Please try again later.';
-    }
-    throw err;
+  const raw = await generateText(prompt, 'ask');
+  if (!raw) {
+    return fallbackAskAnswer(question, scoreboard);
   }
+  return raw;
 }

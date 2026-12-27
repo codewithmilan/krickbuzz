@@ -10,6 +10,8 @@ export const config = {
   adminName: process.env.ADMIN_NAME || 'Admin',
   geminiApiKey: process.env.GEMINI_API_KEY || '',
   geminiModel: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+  groqApiKey: process.env.GROQ_API_KEY || '',
+  groqModel: process.env.GROQ_MODEL || 'llama-3.1-8b-instant',
   simulatorIntervalMs: Number(process.env.SIMULATOR_INTERVAL_MS) || 2500,
   corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:5173',
 };
