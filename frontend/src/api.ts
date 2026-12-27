@@ -11,6 +11,7 @@ import type {
 
 const TOKEN_KEY = 'krikbuzz_token';
 const USER_KEY = 'krikbuzz_user';
+const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
 
 export function getStoredToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -54,7 +55,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new ApiError(data?.error || `Request failed (${res.status})`, res.status);
@@ -138,10 +139,14 @@ export function askMatch(matchId: string, question: string) {
 }
 
 export function getWsUrl(matchId: string, since: number | null): string {
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const params = new URLSearchParams({ matchId });
   if (since !== null && since >= 0) {
     params.set('since', String(since));
   }
+  if (API_BASE) {
+    const wsBase = API_BASE.replace(/^http/, 'ws');
+    return `${wsBase}/ws?${params.toString()}`;
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${window.location.host}/ws?${params.toString()}`;
 }

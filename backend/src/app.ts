@@ -8,7 +8,17 @@ import interactionRoutes from './routes/interactions.js';
 export function createApp() {
   const app = express();
 
-  app.use(cors({ origin: config.corsOrigin, credentials: true }));
+  const allowedOrigins = config.corsOrigin
+    .split(',')
+    .map((o) => o.trim().replace(/\/$/, ''))
+    .filter(Boolean);
+
+  app.use(
+    cors({
+      origin: allowedOrigins.length <= 1 ? allowedOrigins[0] : allowedOrigins,
+      credentials: true,
+    })
+  );
   app.use(express.json());
 
   app.get('/api/health', (_req, res) => {
