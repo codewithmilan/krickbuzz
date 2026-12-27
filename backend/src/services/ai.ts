@@ -4,6 +4,22 @@ import type { IBall } from '../models/Ball.js';
 import type { Scoreboard } from './scoreboard.js';
 
 let client: GoogleGenAI | null = null;
+let quotaCooldownUntil = 0;
+
+function isQuotaError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  if (status === 429) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('RESOURCE_EXHAUSTED') || msg.includes('quota');
+}
+
+function noteQuotaExceeded(context: string): void {
+  const cooldownMs = 15 * 60 * 1000;
+  if (Date.now() >= quotaCooldownUntil) {
+    console.warn(`Gemini quota exceeded (${context}); using fallback for 15m`);
+  }
+  quotaCooldownUntil = Date.now() + cooldownMs;
+}
 
 function getClient(): GoogleGenAI | null {
   const key = config.geminiApiKey.trim();
@@ -59,7 +75,7 @@ export async function moderateChatMessage(
   text: string
 ): Promise<{ abusive: boolean; reason: string }> {
   const ai = getClient();
-  if (!ai) {
+  if (!ai || Date.now() < quotaCooldownUntil) {
     return fallbackModeration(text);
   }
 
@@ -85,14 +101,18 @@ export async function moderateChatMessage(
       reason: typeof parsed.reason === 'string' ? parsed.reason : '',
     };
   } catch (err) {
-    console.error('Gemini moderation failed, using fallback:', err);
+    if (isQuotaError(err)) {
+      noteQuotaExceeded('moderation');
+    } else {
+      console.error('Gemini moderation failed, using fallback:', err);
+    }
     return fallbackModeration(text);
   }
 }
 
 export async function generateBallCommentary(ball: IBall): Promise<string> {
   const ai = getClient();
-  if (!ai) {
+  if (!ai || Date.now() < quotaCooldownUntil) {
     return fallbackCommentary(ball);
   }
 
@@ -125,7 +145,11 @@ export async function generateBallCommentary(ball: IBall): Promise<string> {
     const line = (response.text ?? '').replace(/\s+/g, ' ').trim();
     return line || fallbackCommentary(ball);
   } catch (err) {
-    console.error('Gemini commentary failed, using fallback:', err);
+    if (isQuotaError(err)) {
+      noteQuotaExceeded('commentary');
+    } else {
+      console.error('Gemini commentary failed, using fallback:', err);
+    }
     return fallbackCommentary(ball);
   }
 }
@@ -137,6 +161,9 @@ export async function askMatchQuestion(
   const ai = getClient();
   if (!ai) {
     return 'AI match Q&A is unavailable because GEMINI_API_KEY is not configured.';
+  }
+  if (Date.now() < quotaCooldownUntil) {
+    return 'Gemini API daily free-tier quota is temporarily exhausted. Please try again later.';
   }
 
   // Only include facts derived straight from MongoDB
@@ -178,11 +205,19 @@ export async function askMatchQuestion(
     `QUESTION: ${JSON.stringify(question)}`,
   ].join('\n');
 
-  const response = await ai.models.generateContent({
-    model: config.geminiModel,
-    contents: prompt,
-  });
+  try {
+    const response = await ai.models.generateContent({
+      model: config.geminiModel,
+      contents: prompt,
+    });
 
-  const answer = (response.text ?? '').trim();
-  return answer || 'I could not find an answer to that in the current match data.';
+    const answer = (response.text ?? '').trim();
+    return answer || 'I could not find an answer to that in the current match data.';
+  } catch (err) {
+    if (isQuotaError(err)) {
+      noteQuotaExceeded('ask');
+      return 'Gemini API daily free-tier quota is temporarily exhausted. Please try again later.';
+    }
+    throw err;
+  }
 }
